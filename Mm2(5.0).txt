@@ -30037,13 +30037,37 @@ do
 		})
 
 		-- teleport to a random spawn (the button itself lives in the Teleport group, Fling & Teleport tab)
+		-- post-update the LOBBY also keeps a "Spawns" folder, so a workspace-wide
+		-- FindFirstChild("Spawns", true) hits Lobby.Spawns first and warps you out of the
+		-- round - the lookup must be scoped to the round map (verified on DumpedMap_80469437126309:
+		-- the map keeps its spawn parts in <Map>.Spawns, each named "Spawn")
 		list2.tpRandomSpawn = function()
-			local folder = workspace:FindFirstChild("Spawns", true)
+			local map = nil
+			for _, child in ipairs(workspace:GetChildren()) do
+				if child:IsA("Model") and child.Name ~= "RegularLobby" and child.Name ~= "Lobby"
+					and (child:FindFirstChild("CoinContainer") or child:FindFirstChild("CoinAreas") or child:FindFirstChild("Spawns")) then
+					map = child
+					break
+				end
+			end
+
 			local list = {}
-			if folder then
-				for _, c in ipairs(folder:GetChildren()) do
-					if c:IsA("BasePart") then
+			if map then
+				local spawns = map:FindFirstChild("Spawns")
+				local pool = spawns and spawns:GetDescendants() or map:GetDescendants()
+				for _, c in ipairs(pool) do
+					if c:IsA("BasePart") and (c:IsA("SpawnLocation") or c.Name == "Spawn" or c.Name == "PlayerSpawn" or c.Name == "SpawnPoint") then
 						list[#list + 1] = c
+					end
+				end
+
+				-- nothing named like a spawn: fall back to the parts inside Spawns itself
+				if #list == 0 and spawns then
+					for _, c in ipairs(spawns:GetDescendants()) do
+						if c:IsA("BasePart") then
+							list[#list + 1] = c
+							break
+						end
 					end
 				end
 			end
@@ -52613,6 +52637,7 @@ end
 -- ===== Lobby / Map warp =====
 do
 	local returnCFrame = nil -- where we were in the map before warping to the lobby
+	local returnCFrameMap = nil -- which map model returnCFrame belongs to (guards against map swaps between rounds)
 
 	local function notify(title, content, ok)
 		pcall(function()
@@ -52651,14 +52676,15 @@ do
 		end
 	end
 
-	-- lobby target: workspace.RegularLobby.Spawns (pick one of the spawn parts)
-	local function lobbyCFrame()
-		local lobbyFolder = Workspace:FindFirstChild("RegularLobby")
-		local spawns = lobbyFolder and lobbyFolder:FindFirstChild("Spawns")
-		if not spawns then
-			return nil
-		end
+	-- lobby target: after the post-update patch the game no longer loads "RegularLobby".
+	-- The fresh dump (ValenHub_Dumps / DumpedMap_80469437126309) shows the lobby is now
+	-- workspace.Lobby, whose Spawns model holds 13 SpawnLocations clustered around
+	-- (-367.5, 21, ~424). Try the old name first (in case of a rollback), then "Lobby",
+	-- then any model named like a lobby, and as a last resort fall back to the spawn
+	-- cluster center read from the dump.
+	local LOBBY_DUMP_SPOT = CFrame.new(-367.5, 25.1, 424.317)
 
+	local function spotInSpawns(spawns)
 		if spawns:IsA("BasePart") then
 			return cframeOf(spawns)
 		end
@@ -52675,6 +52701,45 @@ do
 		end
 
 		return cframeOf(spawns)
+	end
+
+	local function lobbyCFrame()
+		local lobbies = {}
+
+		local function addLobby(inst)
+			if inst then
+				lobbies[#lobbies + 1] = inst
+			end
+		end
+
+		addLobby(Workspace:FindFirstChild("RegularLobby"))
+		addLobby(Workspace:FindFirstChild("Lobby"))
+
+		if #lobbies == 0 then
+			for _, child in ipairs(Workspace:GetChildren()) do
+				if child:IsA("Model") and child.Name:lower():find("lobby", 1, true) then
+					lobbies[#lobbies + 1] = child
+				end
+			end
+		end
+
+		for _, lobbyFolder in ipairs(lobbies) do
+			local spawns = lobbyFolder:FindFirstChild("Spawns")
+			if spawns then
+				local cf = spotInSpawns(spawns)
+				if cf then
+					return cf
+				end
+			end
+
+			local part = lobbyFolder:FindFirstChildWhichIsA("SpawnLocation", true)
+			if part then
+				return cframeOf(part)
+			end
+		end
+
+		-- no live lobby model found: use the spawn cluster center from the post-update dump
+		return LOBBY_DUMP_SPOT
 	end
 
 	-- the map of the current round = the model in workspace that has CoinContainer / Spawns
@@ -52696,13 +52761,26 @@ do
 		local spawns = map:FindFirstChild("Spawns")
 		if spawns then
 			local parts = {}
-			for _, p in ipairs(spawns:GetChildren()) do
+			-- post-update maps may nest the spawn parts deeper, so scan the whole folder
+			for _, p in ipairs(spawns:GetDescendants()) do
 				if p:IsA("BasePart") then
 					parts[#parts + 1] = p
 				end
 			end
 			if #parts > 0 then
 				return cframeOf(parts[math.random(1, #parts)])
+			end
+		end
+
+		-- maps without a "Spawns" folder: any SpawnLocation on the map, then a part named like a spawn
+		local part = map:FindFirstChildWhichIsA("SpawnLocation", true)
+		if part then
+			return cframeOf(part)
+		end
+
+		for _, d in ipairs(map:GetDescendants()) do
+			if d:IsA("BasePart") and (d.Name == "Spawn" or d.Name == "PlayerSpawn" or d.Name == "SpawnPoint") then
+				return cframeOf(d)
 			end
 		end
 
@@ -52743,6 +52821,7 @@ do
 		-- remember the map position only if we are actually in a round map
 		if findMap() and not list2.inLobbyNow() then
 			returnCFrame = root.CFrame
+			returnCFrameMap = findMap()
 		end
 
 		if warp(cf) then
@@ -52754,6 +52833,12 @@ do
 		if not findMap() then
 			notify("Error!", "No map loaded - wait for a round to start!", false)
 			return
+		end
+
+		-- the saved spot is only valid on the same map: if the round swapped maps, drop it
+		-- and warp to a spawn of the map that is actually loaded
+		if returnCFrame and returnCFrameMap ~= findMap() then
+			returnCFrame = nil
 		end
 
 		local cf = returnCFrame or mapCFrame()
@@ -73550,7 +73635,8 @@ do
 	end
 
 	local function votePadAt(i)
-		local lobby = workspace:FindFirstChild("RegularLobby")
+		-- post-update the lobby is workspace.Lobby (RegularLobby is gone, see the DumpedMap)
+		local lobby = workspace:FindFirstChild("RegularLobby") or workspace:FindFirstChild("Lobby")
 
 		if not lobby then
 			return nil
@@ -73562,7 +73648,7 @@ do
 	end
 
 	local function scanFixed()
-		local lobby = workspace:FindFirstChild("RegularLobby")
+		local lobby = workspace:FindFirstChild("RegularLobby") or workspace:FindFirstChild("Lobby")
 		local padsFolder = lobby and lobby:FindFirstChild("VotePads")
 		local found = {}
 
